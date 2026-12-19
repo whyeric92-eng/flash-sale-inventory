@@ -153,8 +153,13 @@ public class OrderQueueConsumer implements SmartLifecycle {
             orderService.createOrderFromMessage(message);
             redis.opsForList().remove(PROCESSING_KEY, 1, json);
         } catch (ConflictException | NotFoundException | DataIntegrityViolationException e) {
-            log.warn("Order {} failed for good, stock given back", message.orderNo(), e);
-            redisStockService.restoreAndRemove(message, PROCESSING_KEY, json);
+            if (orderService.orderExists(message.orderNo())) {
+                log.warn("Order {} is duplicated", message.orderNo(), e);
+                redis.opsForList().remove(PROCESSING_KEY, 1, json);
+            } else {
+                log.warn("Order {} failed for good, stock given back", message.orderNo(), e);
+                redisStockService.restoreAndRemove(message, PROCESSING_KEY, json);
+            }
         } catch (RuntimeException e) {
             retryLater(json, e);
         }
