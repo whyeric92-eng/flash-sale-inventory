@@ -99,4 +99,8 @@ public class OrderService {
             return orderRepository.save(order);
         });
     }
+
+    public boolean orderExists(UUID orderNo) {
+        return orderRepository.findByOrderNo(orderNo).isPresent();
+    }
 }

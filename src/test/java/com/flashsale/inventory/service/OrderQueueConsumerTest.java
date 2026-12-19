@@ -2,20 +2,28 @@ package com.flashsale.inventory.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.redis.connection.RedisListCommands.Direction;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import com.flashsale.inventory.TestcontainersConfiguration;
 import com.flashsale.inventory.dto.OrderMessage;
@@ -30,7 +38,7 @@ import com.flashsale.inventory.repository.UserRepository;
 
 // The consumer does not start on its own in tests (see src/test/resources/config/application.properties),
 // so each test here starts it and stops it again.
-@SpringBootTest
+@SpringBootTest(properties = "order-queue.consumer.worker-count=2")
 @Import(TestcontainersConfiguration.class)
 class OrderQueueConsumerTest {
 
@@ -41,6 +49,15 @@ class OrderQueueConsumerTest {
     @Autowired InventoryRepository inventoryRepository;
     @Autowired OrderRepository orderRepository;
     @Autowired StringRedisTemplate redis;
+    @MockitoSpyBean InventoryService inventoryService;
+
+    private void synchronizeConsumers() {
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            barrier.await(5, TimeUnit.SECONDS);
+            return invocation.callRealMethod();
+        }).when(inventoryService).decreaseStock(anyLong(), anyInt());
+    }
 
     @BeforeEach
     void emptyQueues() {
@@ -163,10 +180,35 @@ class OrderQueueConsumerTest {
                         && redis.opsForList().size(OrderQueueConsumer.PROCESSING_KEY) == 0);
 
         assertThat(orderRepository.findByOrderNo(message.orderNo())).as("order row").isPresent();
-        // Taken once from each store. Without the "already exists?" check, the second copy would
-        // hit the UNIQUE constraint, count as a business failure and give the Redis stock back (10).
+        // Both copies represent a single reservation.
         assertThat(databaseStock(productId)).as("Postgres stock").isEqualTo(9);
         assertThat(redisStock(productId)).as("Redis stock").isEqualTo("9");
+    }
+
+    // With one item the duplicate fails at the stock update, otherwise at the unique constraint.
+    @ParameterizedTest(name = "Concurrent duplicate with initial stock {0}")
+    @ValueSource(ints = {10, 1})
+    void concurrentDuplicateMessagesDoNotRestoreStock(int initialStock) {
+        Long userId = saveUser();
+        Long productId = saveProductWithStock(initialStock);
+        OrderMessage message = new OrderMessage(UUID.randomUUID(), userId, productId, 1);
+        assertThat(redisStockService.tryDecreaseAndEnqueue(message)).isTrue();
+
+        String json = redis.opsForList().index(RedisStockService.QUEUE_KEY, 0);
+        redis.opsForList().leftPush(RedisStockService.QUEUE_KEY, json);
+
+        // Both workers must pass the initial order lookup before either can take stock.
+        synchronizeConsumers();
+        consumer.start();
+
+        await().atMost(Duration.ofSeconds(10)).until(() ->
+                redis.opsForList().size(RedisStockService.QUEUE_KEY) == 0
+                        && redis.opsForList().size(OrderQueueConsumer.PROCESSING_KEY) == 0);
+
+        assertThat(orderRepository.countByProductId(productId)).isEqualTo(1);
+        int remaining = initialStock - 1;
+        assertThat(databaseStock(productId)).as("Postgres stock").isEqualTo(remaining);
+        assertThat(redisStock(productId)).as("Redis stock").isEqualTo(String.valueOf(remaining));
     }
 
     @Test

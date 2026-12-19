@@ -1,6 +1,9 @@
 package com.flashsale.inventory.service;
 
 import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,20 +46,23 @@ public class OrderQueueConsumer implements SmartLifecycle {
     private final RedisStockService redisStockService;
     private final JsonMapper jsonMapper;
     private final boolean autoStartup;
+    private final int workerCount;
 
     // volatile: stop() runs on a Spring thread, the loop runs on the worker thread.
     // Without it the worker may never see the change and keep looping.
     private volatile boolean running;
-    private Thread worker;
+    private ExecutorService executor;
 
     public OrderQueueConsumer(StringRedisTemplate redis, OrderService orderService,
             RedisStockService redisStockService, JsonMapper jsonMapper,
-            @Value("${order-queue.consumer.auto-startup:true}") boolean autoStartup) {
+            @Value("${order-queue.consumer.auto-startup:true}") boolean autoStartup,
+            @Value("${order-queue.consumer.worker-count:1}") int workerCount) {
         this.redis = redis;
         this.orderService = orderService;
         this.redisStockService = redisStockService;
         this.jsonMapper = jsonMapper;
         this.autoStartup = autoStartup;
+        this.workerCount = workerCount;
     }
 
     @Override
@@ -66,18 +72,24 @@ public class OrderQueueConsumer implements SmartLifecycle {
             RedisStockService.QUEUE_KEY, Direction.RIGHT) != null ) {
                 log.info("Requeued an order message left over from the last run");
             }
-        worker = new Thread(this::loop, "order-queue-consumer");
-        worker.start();
+        executor = Executors.newFixedThreadPool(workerCount);
+        for (int i = 0; i < workerCount; i++) {
+            executor.submit(this::loop);
+        }
         log.info("Order queue consumer started");
     }
 
     @Override
     public void stop() {
         running = false;
+        executor.shutdown();
         try {
             // The loop checks `running` at least every POLL_TIMEOUT, so this returns quickly once the current message is done.
-            worker.join(5_000);
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
         } catch (InterruptedException e) {
+            executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
         log.info("Order queue consumer stopped");
@@ -141,8 +153,13 @@ public class OrderQueueConsumer implements SmartLifecycle {
             orderService.createOrderFromMessage(message);
             redis.opsForList().remove(PROCESSING_KEY, 1, json);
         } catch (ConflictException | NotFoundException | DataIntegrityViolationException e) {
-            log.warn("Order {} failed for good, stock given back", message.orderNo(), e);
-            redisStockService.restoreAndRemove(message, PROCESSING_KEY, json);
+            if (orderService.orderExists(message.orderNo())) {
+                log.warn("Order {} is duplicated", message.orderNo(), e);
+                redis.opsForList().remove(PROCESSING_KEY, 1, json);
+            } else {
+                log.warn("Order {} failed for good, stock given back", message.orderNo(), e);
+                redisStockService.restoreAndRemove(message, PROCESSING_KEY, json);
+            }
         } catch (RuntimeException e) {
             retryLater(json, e);
         }
