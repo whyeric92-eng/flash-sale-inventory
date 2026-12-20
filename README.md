@@ -8,7 +8,7 @@ fixed it step by step and measured each step with load tests.
   background consumer writes them to PostgreSQL.
 - **Every step has evidence**: a Testcontainers concurrency test, plus load-test numbers (below) for each stage.
 
-![CI](https://github.com/whyeric92-eng/flash-sale-inventory/actions/workflows/ci.yml/badge.svg)
+![CI/CD](https://github.com/whyeric92-eng/flash-sale-inventory/actions/workflows/ci-cd.yml/badge.svg)
 
 ## Tech stack
 
