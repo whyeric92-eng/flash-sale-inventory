@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Flash Sale Inventory updates every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=flash-sale-deploy.service
+
+[Install]
+WantedBy=timers.target
