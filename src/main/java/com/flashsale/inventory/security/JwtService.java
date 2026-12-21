@@ -7,6 +7,10 @@ import javax.crypto.SecretKey;
 
 import org.springframework.stereotype.Service;
 
+import com.flashsale.inventory.entity.Role;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.io.Decoders;
@@ -26,22 +30,25 @@ public class JwtService {
         this.parser = Jwts.parser().verifyWith(key).build();
     }
 
-    public String generateToken(Long userId) {
+    public String generateToken(Long userId, Role role) {
         Date now = new Date();
         return Jwts.builder()
                 .subject(String.valueOf(userId))
+                .claim("role", role.name())
                 .issuedAt(now)
                 .expiration(new Date(now.getTime() + expiration.toMillis()))
                 .signWith(key)
                 .compact();
     }
 
-    // Throws JwtException if the signature is invalid or the token has expired,
-    // and NumberFormatException if the subject is not a user id (e.g. a pre-id token).
-    public Long extractUserId(String token) {
-        String subject = parser.parseSignedClaims(token)
-                .getPayload()
-                .getSubject();
-        return Long.parseLong(subject);
+    public record JwtPrincipal(Long userId, Role role) {}
+
+    public JwtPrincipal extractPrincipal(String token) {
+        Claims claims = parser.parseSignedClaims(token).getPayload();
+        String role = claims.get("role", String.class);
+        if (role == null) {
+            throw new JwtException("Missing role claim");
+        }
+        return new JwtPrincipal(Long.parseLong(claims.getSubject()), Role.valueOf(role));
     }
 }
